@@ -1,63 +1,84 @@
-name: Build APK
+name: Build MailGen 5.6.2 APK
 
 on:
   push:
   workflow_dispatch:
 
-# A new push cancels the older build of the same branch instead of queuing duplicates.
+permissions:
+  contents: read
+
 concurrency:
-  group: build-${{ github.ref }}
+  group: mailgen-build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Unzip and locate project
-        run: |
-          for z in *.zip; do [ -f "$z" ] && unzip -q -o "$z" -d project; done || true
-          F=$(find . -name settings.gradle -not -path "./.git/*" | head -n 1)
-          if [ -z "$F" ]; then
-            echo "settings.gradle не найден. Содержимое репозитория:"
-            find . -not -path "./.git/*" | head -n 60
-            exit 1
-          fi
-          D=$(dirname "$F")
-          echo "Проект найден в: $D"
-          echo "PROJECT_DIR=$D" >> "$GITHUB_ENV"
-
-      - uses: actions/setup-java@v4
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
-
-      - name: Accept Android licenses
-        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-
-      - uses: gradle/actions/setup-gradle@v4
+          java-version: '17'
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: 8.9
-
-      - name: Build debug APK
-        working-directory: ${{ env.PROJECT_DIR }}
+          gradle-version: '8.9'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+      - name: Locate project or extract uploaded ZIP
+        id: project
         shell: bash
-        run: gradle assembleDebug --no-daemon --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
-
-      - name: Upload build log on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: MailGen-build-log
-          path: build.log
-          if-no-files-found: ignore
-
-      - name: Rename APK
-        run: cp "$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk" MailGen-5.2.apk
-
+        run: |
+          set -Eeuo pipefail
+          WORK="$RUNNER_TEMP/mailgen"
+          mkdir -p "$WORK/unpacked"
+          PROJECT=""
+          if [[ -f settings.gradle || -f settings.gradle.kts ]]; then
+            PROJECT="$GITHUB_WORKSPACE"
+          else
+            while IFS= read -r -d '' ZIP; do
+              unzip -oq "$ZIP" -d "$WORK/unpacked"
+              while IFS= read -r -d '' SETTINGS; do
+                DIR="$(dirname "$SETTINGS")"
+                if [[ -f "$DIR/app/build.gradle" || -f "$DIR/app/build.gradle.kts" ]]; then
+                  PROJECT="$DIR"; break 2
+                fi
+              done < <(find "$WORK/unpacked" -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print0)
+            done < <(find "$GITHUB_WORKSPACE" -maxdepth 3 -type f -iname '*.zip' -not -path '*/.git/*' -print0)
+          fi
+          if [[ -z "$PROJECT" ]]; then
+            echo '::error::Не найден Gradle-проект: нужен settings.gradle и app/build.gradle.'
+            exit 1
+          fi
+          echo "dir=$PROJECT" >> "$GITHUB_OUTPUT"
+          echo "Using project: $PROJECT"
+      - name: Accept Android SDK licenses and install platform
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      - name: Build debug APK
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "${{ steps.project.outputs.dir }}"
+          if [[ -f gradlew ]]; then chmod +x gradlew; ./gradlew --no-daemon clean assembleDebug; else gradle --no-daemon clean assembleDebug; fi
+      - name: Verify and upload APK
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PROJECT="${{ steps.project.outputs.dir }}"
+          APK="$(find "$PROJECT" -type f -path '*/build/outputs/apk/debug/*.apk' ! -name '*androidTest*' | head -n1)"
+          [[ -n "$APK" && -s "$APK" ]] || { echo '::error::APK не создан'; exit 1; }
+          cp "$APK" "$GITHUB_WORKSPACE/MailGen-5.6.2-debug.apk"
       - uses: actions/upload-artifact@v4
         with:
-          name: MailGen-5.2-APK
-          path: MailGen-5.2.apk
+          name: MailGen-5.6.2-debug-APK
+          path: MailGen-5.6.2-debug.apk
+          if-no-files-found: error
+          retention-days: 14
