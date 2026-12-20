@@ -15,20 +15,26 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+
+      # Ubuntu GitHub runners already include Android SDK.
+      # Avoid setup-android@v3: it tries to install the removed SDK package "tools".
       - name: Locate project or extract uploaded ZIP
         id: project
         shell: bash
@@ -37,46 +43,72 @@ jobs:
           WORK="$RUNNER_TEMP/mailgen"
           mkdir -p "$WORK/unpacked"
           PROJECT=""
-          if [[ -f settings.gradle || -f settings.gradle.kts ]]; then
+
+          if [[ -f "$GITHUB_WORKSPACE/settings.gradle" || -f "$GITHUB_WORKSPACE/settings.gradle.kts" ]]; then
             PROJECT="$GITHUB_WORKSPACE"
           else
             while IFS= read -r -d '' ZIP; do
+              echo "Checking ZIP: $ZIP"
               unzip -oq "$ZIP" -d "$WORK/unpacked"
               while IFS= read -r -d '' SETTINGS; do
                 DIR="$(dirname "$SETTINGS")"
                 if [[ -f "$DIR/app/build.gradle" || -f "$DIR/app/build.gradle.kts" ]]; then
-                  PROJECT="$DIR"; break 2
+                  PROJECT="$DIR"
+                  break 2
                 fi
               done < <(find "$WORK/unpacked" -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print0)
-            done < <(find "$GITHUB_WORKSPACE" -maxdepth 3 -type f -iname '*.zip' -not -path '*/.git/*' -print0)
+            done < <(find "$GITHUB_WORKSPACE" -maxdepth 5 -type f -iname '*.zip' -not -path '*/.git/*' -print0)
           fi
+
           if [[ -z "$PROJECT" ]]; then
-            echo '::error::Не найден Gradle-проект: нужен settings.gradle и app/build.gradle.'
+            echo '::error::Не найден Gradle-проект: нужны settings.gradle и app/build.gradle внутри репозитория или ZIP.'
             exit 1
           fi
+
           echo "dir=$PROJECT" >> "$GITHUB_OUTPUT"
           echo "Using project: $PROJECT"
+          ls -la "$PROJECT"
+
       - name: Accept Android SDK licenses and install platform
         shell: bash
         run: |
           set -Eeuo pipefail
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            echo '::error::sdkmanager не найден в установленном Android SDK.'
+            exit 1
+          fi
+          echo "Using sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
       - name: Build debug APK
         shell: bash
         run: |
           set -Eeuo pipefail
           cd "${{ steps.project.outputs.dir }}"
-          if [[ -f gradlew ]]; then chmod +x gradlew; ./gradlew --no-daemon clean assembleDebug; else gradle --no-daemon clean assembleDebug; fi
-      - name: Verify and upload APK
+          if [[ -f gradlew ]]; then
+            chmod +x gradlew
+            ./gradlew --no-daemon --stacktrace clean assembleDebug
+          else
+            gradle --no-daemon --stacktrace clean assembleDebug
+          fi
+
+      - name: Verify APK
         shell: bash
         run: |
           set -Eeuo pipefail
           PROJECT="${{ steps.project.outputs.dir }}"
-          APK="$(find "$PROJECT" -type f -path '*/build/outputs/apk/debug/*.apk' ! -name '*androidTest*' | head -n1)"
-          [[ -n "$APK" && -s "$APK" ]] || { echo '::error::APK не создан'; exit 1; }
+          APK="$(find "$PROJECT" -type f -path '*/build/outputs/apk/debug/*.apk' ! -name '*androidTest*' -print -quit)"
+          if [[ -z "$APK" || ! -s "$APK" ]]; then
+            echo '::error::APK не создан. Проверьте вывод Gradle выше.'
+            exit 1
+          fi
           cp "$APK" "$GITHUB_WORKSPACE/MailGen-5.6.2-debug.apk"
-      - uses: actions/upload-artifact@v4
+          ls -lh "$GITHUB_WORKSPACE/MailGen-5.6.2-debug.apk"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
         with:
           name: MailGen-5.6.2-debug-APK
           path: MailGen-5.6.2-debug.apk
