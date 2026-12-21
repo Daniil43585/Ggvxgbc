@@ -1,0 +1,111 @@
+name: MailGen Network Diagnostic
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '*.zip'
+      - '**/*.zip'
+      - '.github/workflows/network-diagnostic.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract project ZIP safely
+        id: project
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          import os, zipfile
+          from pathlib import Path
+
+          root = Path(os.environ["GITHUB_WORKSPACE"])
+          zips = sorted(root.glob("*.zip"))
+          if not zips:
+              zips = sorted(root.rglob("*.zip"))
+          if not zips:
+              raise SystemExit("ERROR: ZIP archive not found")
+
+          archive = zips[0]
+          dest = Path(os.environ["RUNNER_TEMP"]) / "mailgen-diagnostic"
+          dest.mkdir(parents=True, exist_ok=True)
+          with zipfile.ZipFile(archive) as z:
+              for item in z.infolist():
+                  target = (dest / item.filename).resolve()
+                  if dest.resolve() not in target.parents and target != dest.resolve():
+                      raise SystemExit("Unsafe ZIP path rejected")
+              z.extractall(dest)
+
+          candidates = []
+          for settings in list(dest.rglob("settings.gradle")) + list(dest.rglob("settings.gradle.kts")):
+              folder = settings.parent
+              if (folder / "app/build.gradle").exists() or (folder / "app/build.gradle.kts").exists():
+                  candidates.append(folder)
+          if not candidates:
+              raise SystemExit("ERROR: Android Gradle project not found in ZIP")
+          project = candidates[0]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"project_dir={project}\n")
+          print(f"Archive: {archive.name}")
+          print(f"Project root: {project}")
+          PY
+
+      - name: Inspect network implementation safely
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 - "${{ steps.project.outputs.project_dir }}" <<'PY'
+          import re, sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          wanted = {"MailGenCloud.java", "MailGenNetworkFragment.java", "SettingsFragment.java", "Http.java"}
+          files = [p for p in root.rglob("*.java") if p.name in wanted]
+          secret_patterns = [
+              (re.compile(r'sb_(?:publishable|secret)_[A-Za-z0-9_-]+'), '[REDACTED_SUPABASE_KEY]'),
+              (re.compile(r'eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}'), '[REDACTED_JWT]'),
+              (re.compile(r"""(?i)(password|passwd|secret|api[_-]?key)(\s*[:=]\s*["\'])[^"\']+"""), r"\1\2[REDACTED]"),
+          ]
+
+          def scrub(text):
+              for pattern, replacement in secret_patterns:
+                  text = pattern.sub(replacement, text)
+              return text
+
+          print("===== MAILGEN NETWORK DIAGNOSTIC =====")
+          manifest = root / "app/src/main/AndroidManifest.xml"
+          if manifest.exists():
+              print("\n===== AndroidManifest.xml =====")
+              print(scrub(manifest.read_text(errors="replace"))[:16000])
+
+          if not files:
+              print("WARNING: No expected Java source files found.")
+          for path in sorted(files):
+              lines = path.read_text(errors="replace").splitlines()
+              print(f"\n===== {path.relative_to(root)} ({len(lines)} lines) =====")
+              if path.name == "SettingsFragment.java":
+                  needles = ("saveCloud", "signIn", "signUp", "cloudEmail", "cloudPassword", "cloudUsername", "cloudStatus")
+                  indexes = {i for i, line in enumerate(lines) if any(n.lower() in line.lower() for n in needles)}
+                  chosen = set()
+                  for i in indexes:
+                      chosen.update(range(max(0, i-8), min(len(lines), i+18)))
+                  last = -2
+                  for i in sorted(chosen):
+                      if i > last + 1:
+                          print("  ...")
+                      print(f"{i+1:04d}: {scrub(lines[i])}")
+                      last = i
+              else:
+                  for i, line in enumerate(lines, 1):
+                      print(f"{i:04d}: {scrub(line)}")
+          print("===== END DIAGNOSTIC =====")
+          PY
